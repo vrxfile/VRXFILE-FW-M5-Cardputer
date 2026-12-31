@@ -812,6 +812,127 @@ void loadPaintFromFlash() {
   }
 }
 
+bool paintOpenExternalFile(bool fromSd, const char* fullPath,
+                           const uint8_t* rawMemData = nullptr, uint32_t rawMemLen = 0UL) {
+  if (fullPath == nullptr || fullPath[0] == '\0') return false;
+  if (!paintEnsurePsramBuffers()) return false;
+
+  uint32_t sz = 0UL;
+  if (rawMemData != nullptr && rawMemLen > 0UL) {
+    if (rawMemLen > PAINT_CODEC_BUF_BYTES) {
+      paintFreePsramBuffers();
+      return false;
+    }
+    memcpy(paintCodecBuf, rawMemData, rawMemLen);
+    sz = rawMemLen;
+  } else {
+    if (fromSd) {
+      if (!cardputerCheckSdReady(false)) {
+        paintFreePsramBuffers();
+        return false;
+      }
+      File f = SD.open(fullPath, FILE_READ);
+      if (!f) {
+        paintFreePsramBuffers();
+        return false;
+      }
+      sz = (uint32_t)f.size();
+      if (sz == 0UL || sz > PAINT_CODEC_BUF_BYTES) {
+        f.close();
+        paintFreePsramBuffers();
+        return false;
+      }
+      size_t got = f.read(paintCodecBuf, sz);
+      f.close();
+      if (got != sz) {
+        paintFreePsramBuffers();
+        return false;
+      }
+    } else {
+      if (!flashFsEnsureMounted()) {
+        paintFreePsramBuffers();
+        return false;
+      }
+      File f = flashFs().open(fullPath, FILE_READ);
+      if (!f) {
+        paintFreePsramBuffers();
+        return false;
+      }
+      sz = (uint32_t)f.size();
+      if (sz == 0UL || sz > PAINT_CODEC_BUF_BYTES) {
+        f.close();
+        paintFreePsramBuffers();
+        return false;
+      }
+      size_t got = f.read(paintCodecBuf, sz);
+      f.close();
+      if (got != sz) {
+        paintFreePsramBuffers();
+        return false;
+      }
+    }
+  }
+
+  uint8_t fg = paintColorIdx % PAINT_COLOR_COUNT;
+  uint8_t bg = paintBgIdx % PAINT_BG_COUNT;
+  uint8_t szIdx = paintSizeIdx % PAINT_SIZE_COUNT;
+  uint8_t brIdx = paintBrushIdx % PAINT_BRUSH_COUNT;
+
+  bool decoded = false;
+  if (sz >= PAINT_HEADER_BYTES &&
+      paintDecodeFileFromBuf(paintCodecBuf, sz, paintCanvas, &fg, &bg, &szIdx, &brIdx, nullptr)) {
+    decoded = true;
+  } else if (sz == (uint32_t)PAINT_BUF_BYTES) {
+    // Raw 120x86 4-bit packed canvas dump (.raw)
+    memcpy(paintCanvas, paintCodecBuf, PAINT_BUF_BYTES);
+    decoded = true;
+  }
+
+  if (!decoded) {
+    paintFreePsramBuffers();
+    return false;
+  }
+
+  paintColorIdx      = fg;
+  paintBgIdx         = bg;
+  paintSizeIdx       = szIdx;
+  paintBrushIdx      = brIdx;
+  paintView          = PAINT_VIEW_CANVAS;
+  paintPendingDelIdx = -1;
+  paintActiveFileIdx = -1;
+  paintDrawing       = false;
+  paintLastX         = -1;
+  paintLastY         = -1;
+  paintStrokeStep    = 0UL;
+  paintSaveBannerMs  = 0UL;
+
+  // Sync gallery only when opened from the currently active default Paint storage
+  bool sdPresent = cardputerCheckSdReady(false);
+  if (rawMemData == nullptr && (fromSd == sdPresent)) {
+    paintScanGallery();
+    for (uint8_t i = 0; i < paintFileCount; i++) {
+      if (strcmp(paintFiles[i].fullPath, fullPath) == 0) {
+        paintActiveFileIdx = (int16_t)i;
+        break;
+      }
+    }
+  } else {
+    paintUsingSd = fromSd;
+    paintFsReady = true;
+  }
+
+  const char* base = strrchr(fullPath, '/');
+  base = (base != nullptr) ? (base + 1) : fullPath;
+  snprintf(paintStatusMsg, sizeof(paintStatusMsg), "Open %s", base);
+
+  cardputerCursorX      = 120;
+  cardputerCursorY      = 114;
+  cardputerCursorShown  = true;
+  cardputerCursorHideMs = millis() + 6000UL;
+  currentScreen         = SCREEN_PAINT;
+  return true;
+}
+
 // ----------------------------------------------------------------------------
 // BRUSH ENGINE (ROUND / SQUARE / SPRAY / DASHED)
 // ----------------------------------------------------------------------------

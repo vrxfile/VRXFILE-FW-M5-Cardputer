@@ -116,7 +116,11 @@ static i2s_chan_handle_t vrecTxChan        = NULL;
 #endif
 
 static File vrecActiveFile;
-static char vrecActivePath[40]             = "";
+static char vrecActivePath[128]            = "";
+static bool vrecExternalActive             = false;
+static bool vrecExternalFromSd             = false;
+static char vrecExternalPath[128]          = "";
+static VoiceRecFileEntry vrecExternalEntry;
 static uint32_t vrecWrittenDataBytes       = 0;
 static uint32_t vrecLastUiDrawMs           = 0;
 static uint8_t vrecWaveHistory[VREC_WAVE_BARS];
@@ -993,7 +997,7 @@ bool startVoiceRecording() {
   return true;
 }
 
-bool startVoicePlayback(int16_t fileIdx) {
+static bool startVoicePlaybackFromFs(fs::FS& fsRef, const char* fullPath, const char* dispName) {
   stopVoiceRecording();
   stopVoicePlayback();
   stopSoundGenerator();
@@ -1005,19 +1009,18 @@ bool startVoicePlayback(int16_t fileIdx) {
   stopDtmfDecoder();
   stopMorseDecoder();
 
-  if (fileIdx < 0 || fileIdx >= (int16_t)vrecFileCount) {
+  if (fullPath == NULL || fullPath[0] == '\0') {
     snprintf(vrecStatusMsg, sizeof(vrecStatusMsg), "No recording selected");
     return false;
   }
-  if (!vrecEnsureFsMounted(false) || !vrecEnsureBuffers()) {
-    snprintf(vrecStatusMsg, sizeof(vrecStatusMsg), "Buffer / FS unavailable");
+  if (!vrecEnsureBuffers()) {
+    snprintf(vrecStatusMsg, sizeof(vrecStatusMsg), "Buffer unavailable");
     return false;
   }
 
-  vrecSelectedIdx = fileIdx;
-  strncpy(vrecActivePath, vrecFiles[fileIdx].fullPath, sizeof(vrecActivePath) - 1);
+  strncpy(vrecActivePath, fullPath, sizeof(vrecActivePath) - 1);
   vrecActivePath[sizeof(vrecActivePath) - 1] = '\0';
-  vrecActiveFile = vrecActiveFs().open(vrecActivePath, FILE_READ);
+  vrecActiveFile = fsRef.open(vrecActivePath, FILE_READ);
   if (!vrecActiveFile) {
     snprintf(vrecStatusMsg, sizeof(vrecStatusMsg), "Open WAV failed");
     return false;
@@ -1144,8 +1147,93 @@ bool startVoicePlayback(int16_t fileIdx) {
     return false;
   }
 
-  snprintf(vrecStatusMsg, sizeof(vrecStatusMsg), "Playing: %s", vrecFiles[fileIdx].name);
+  snprintf(vrecStatusMsg, sizeof(vrecStatusMsg), "Playing: %s", (dispName != NULL) ? dispName : vrecActivePath);
   vrecLastUiDrawMs = 0UL;
+  return true;
+}
+
+bool startVoicePlayback(int16_t fileIdx) {
+  if (fileIdx < 0 || fileIdx >= (int16_t)vrecFileCount) {
+    snprintf(vrecStatusMsg, sizeof(vrecStatusMsg), "No recording selected");
+    return false;
+  }
+  if (!vrecEnsureFsMounted(false)) {
+    snprintf(vrecStatusMsg, sizeof(vrecStatusMsg), "FS unavailable");
+    return false;
+  }
+  vrecExternalActive = false;
+  vrecSelectedIdx    = fileIdx;
+  return startVoicePlaybackFromFs(vrecActiveFs(), vrecFiles[fileIdx].fullPath, vrecFiles[fileIdx].name);
+}
+
+bool voiceRecorderOpenExternalFile(bool fromSd, const char* fullPath) {
+  if (fullPath == NULL || fullPath[0] == '\0') return false;
+  if (fromSd) {
+    if (!cardputerCheckSdReady(false)) return false;
+  } else {
+    if (!flashFsEnsureMounted()) return false;
+  }
+
+  fs::FS& targetFs = fromSd ? (fs::FS&)SD : flashFs();
+  File probe = targetFs.open(fullPath, FILE_READ);
+  if (!probe) return false;
+  uint32_t fileSz = (uint32_t)probe.size();
+  uint8_t hdr[VREC_WAV_HEADER_BYTES];
+  bool validWav = (probe.read(hdr, VREC_WAV_HEADER_BYTES) == VREC_WAV_HEADER_BYTES &&
+                   memcmp(hdr, "RIFF", 4) == 0 &&
+                   memcmp(hdr + 8, "WAVE", 4) == 0 &&
+                   vrecReadU16LE(hdr + 20) == (uint16_t)VREC_ADPCM_FORMAT_TAG &&
+                   (vrecReadU32LE(hdr + 56) / VREC_ADPCM_BLOCK_ALIGN) > 0UL);
+  probe.close();
+  if (!validWav) return false;
+
+  vrecView             = VREC_VIEW_MAIN;
+  vrecPendingDeleteIdx = -1;
+  vrecExternalActive   = false;
+  if (!vrecEnsureBuffers()) return false;
+
+  bool sdPresent = cardputerCheckSdReady(false);
+  int16_t matchedIdx = -1;
+  if (fromSd == sdPresent) {
+    vrecScanRecordings();
+    for (uint8_t i = 0; i < vrecFileCount; i++) {
+      if (strcmp(vrecFiles[i].fullPath, fullPath) == 0) {
+        matchedIdx = (int16_t)i;
+        break;
+      }
+    }
+  } else {
+    vrecUsingSd   = fromSd;
+    vrecFsMounted = true;
+  }
+
+  const char* base = strrchr(fullPath, '/');
+  base = (base != NULL) ? (base + 1) : fullPath;
+
+  if (matchedIdx >= 0) {
+    vrecSelectedIdx = matchedIdx;
+    if (!startVoicePlayback(matchedIdx)) {
+      vrecFreeBuffers();
+      return false;
+    }
+  } else {
+    vrecExternalActive = true;
+    vrecExternalFromSd = fromSd;
+    strncpy(vrecExternalPath, fullPath, sizeof(vrecExternalPath) - 1);
+    vrecExternalPath[sizeof(vrecExternalPath) - 1] = '\0';
+    memset(&vrecExternalEntry, 0, sizeof(vrecExternalEntry));
+    strncpy(vrecExternalEntry.name, base, sizeof(vrecExternalEntry.name) - 1);
+    strncpy(vrecExternalEntry.fullPath, fullPath, sizeof(vrecExternalEntry.fullPath) - 1);
+    vrecExternalEntry.sizeBytes  = fileSz;
+    vrecExternalEntry.durationMs = vrecDurationMsFromFileSize(fileSz);
+    if (!startVoicePlaybackFromFs(targetFs, vrecExternalPath, vrecExternalEntry.name)) {
+      vrecExternalActive = false;
+      vrecFreeBuffers();
+      return false;
+    }
+  }
+
+  currentScreen = SCREEN_VOICE_RECORDER;
   return true;
 }
 
@@ -1162,6 +1250,7 @@ static bool vrecDeleteRecording(int16_t fileIdx) {
 void enterVoiceRecorderScreen() {
   vrecView             = VREC_VIEW_MAIN;
   vrecPendingDeleteIdx = -1;
+  vrecExternalActive   = false;
   vrecEnsureBuffers();
   vrecScanRecordings();
   if (vrecFsMounted) {
@@ -1176,6 +1265,7 @@ void exitVoiceRecorderScreen() {
   vrecFreeBuffers();
   vrecView             = VREC_VIEW_MAIN;
   vrecPendingDeleteIdx = -1;
+  vrecExternalActive   = false;
   currentScreen        = SCREEN_MAIN_MENU;
 }
 
@@ -1272,6 +1362,8 @@ static void drawVoiceRecorderMainView() {
     dispMs = (uint32_t)(((uint64_t)vrecActiveBlocks * (uint64_t)VREC_ADPCM_SAMPLES_BLK * 1000ULL) / (uint64_t)VREC_SAMPLE_RATE);
   } else if (voiceRecorderPlaying) {
     dispMs = (uint32_t)(((uint64_t)vrecActiveBlocks * (uint64_t)VREC_ADPCM_SAMPLES_BLK * 1000ULL) / (uint64_t)VREC_SAMPLE_RATE);
+  } else if (vrecExternalActive) {
+    dispMs = vrecExternalEntry.durationMs;
   } else if (vrecSelectedIdx >= 0 && vrecSelectedIdx < (int16_t)vrecFileCount) {
     dispMs = vrecFiles[vrecSelectedIdx].durationMs;
   }
@@ -1362,7 +1454,8 @@ static void drawVoiceRecorderMainView() {
   canvas.drawString(voiceRecorderRecording ? "STOP" : "REC", 45, 185);
 
   // 2. PLAY / STOP button (x=88..162)
-  bool canPlay = (!voiceRecorderRecording && vrecSelectedIdx >= 0 && vrecSelectedIdx < (int16_t)vrecFileCount);
+  bool canPlay = (!voiceRecorderRecording &&
+                  (vrecExternalActive || (vrecSelectedIdx >= 0 && vrecSelectedIdx < (int16_t)vrecFileCount)));
   uint16_t playFill = voiceRecorderPlaying ? 0x0320 : COLOR_HEX_FILL;
   uint16_t playBord = canPlay ? COLOR_GREEN : COLOR_HEX_BORDER;
   uint16_t playIcon = canPlay ? COLOR_GREEN : COLOR_SUBTEXT;
@@ -1392,8 +1485,8 @@ static void drawVoiceRecorderMainView() {
   // Bottom selected-track + quick delete bar (y=203..234)
   canvas.fillRoundRect(8, 203, 224, 31, 6, COLOR_HEX_FILL);
   canvas.drawRoundRect(8, 203, 224, 31, 6, COLOR_HEX_BORDER);
-  if (vrecSelectedIdx >= 0 && vrecSelectedIdx < (int16_t)vrecFileCount) {
-    const VoiceRecFileEntry &sel = vrecFiles[vrecSelectedIdx];
+  if (vrecExternalActive || (vrecSelectedIdx >= 0 && vrecSelectedIdx < (int16_t)vrecFileCount)) {
+    const VoiceRecFileEntry &sel = vrecExternalActive ? vrecExternalEntry : vrecFiles[vrecSelectedIdx];
     char durBuf[10], szBuf[10], subBuf[28];
     vrecFormatMmSs(sel.durationMs, durBuf, sizeof(durBuf));
     vrecFormatSizeShort(sel.sizeBytes, szBuf, sizeof(szBuf));
@@ -1408,8 +1501,8 @@ static void drawVoiceRecorderMainView() {
     canvas.drawString(subBuf, 14, 225);
     canvas.clearClipRect();
 
-    // Quick DEL button (x=190..228, y=207..230)
-    bool delEnabled = (!voiceRecorderRecording && !voiceRecorderPlaying);
+    // Quick DEL button (x=190..228, y=207..230) - disabled for external files outside /records
+    bool delEnabled = (!vrecExternalActive && !voiceRecorderRecording && !voiceRecorderPlaying);
     canvas.fillRoundRect(190, 207, 38, 23, 5, delEnabled ? 0x4800 : 0x18E3);
     canvas.drawRoundRect(190, 207, 38, 23, 5, delEnabled ? COLOR_RED : COLOR_HEX_BORDER);
     canvas.setTextDatum(MC_DATUM);
@@ -1694,6 +1787,7 @@ void handleVoiceRecorderScreenTap(int16_t x, int16_t y) {
           return;
         }
         // Tap on row info -> select recording and return to Main view
+        vrecExternalActive = false;
         vrecSelectedIdx = (int16_t)idx;
         vrecView = VREC_VIEW_MAIN;
         renderCurrentScreen();
@@ -1728,6 +1822,7 @@ void handleVoiceRecorderScreenTap(int16_t x, int16_t y) {
       if (voiceRecorderRecording) {
         stopVoiceRecording();
       } else {
+        vrecExternalActive = false;
         startVoiceRecording();
       }
       renderCurrentScreen();
@@ -1738,6 +1833,9 @@ void handleVoiceRecorderScreenTap(int16_t x, int16_t y) {
       if (voiceRecorderPlaying) {
         stopVoicePlayback();
         snprintf(vrecStatusMsg, sizeof(vrecStatusMsg), "Playback stopped");
+      } else if (!voiceRecorderRecording && vrecExternalActive) {
+        fs::FS& extFs = vrecExternalFromSd ? (fs::FS&)SD : flashFs();
+        startVoicePlaybackFromFs(extFs, vrecExternalPath, vrecExternalEntry.name);
       } else if (!voiceRecorderRecording && vrecSelectedIdx >= 0 && vrecSelectedIdx < (int16_t)vrecFileCount) {
         startVoicePlayback(vrecSelectedIdx);
       }
@@ -1757,7 +1855,7 @@ void handleVoiceRecorderScreenTap(int16_t x, int16_t y) {
 
   // Bottom bar quick DEL button (x=188..232, y=202..236)
   if (y >= 202 && y <= 236 && x >= 188 && x <= 232) {
-    if (!voiceRecorderRecording && !voiceRecorderPlaying &&
+    if (!vrecExternalActive && !voiceRecorderRecording && !voiceRecorderPlaying &&
         vrecSelectedIdx >= 0 && vrecSelectedIdx < (int16_t)vrecFileCount) {
       vrecPendingDeleteIdx = vrecSelectedIdx;
       vrecView = VREC_VIEW_CONFIRM_DEL;

@@ -10,11 +10,16 @@
 //   - Screen 1 (FM_VIEW_DRIVES): Drive selection (SPIFFS + FAT partitions on SD)
 //   - Screen 2 (FM_VIEW_LIST):   Folder & file list
 //       * Up / Down : move cursor
-//       * OK (Enter): enter folder or open file in plain-text viewer
+//       * OK (Enter): enter folder or open "Open with" dialog on file
 //       * Del       : go up one folder level (or back to Drive selection from /)
-//   - Screen 3 (FM_VIEW_VIEWER): Plain-text file viewer
-//       * Up / Down   : scroll line by line
-//       * Left / Right: scroll page by page (10 lines)
+//   - Modal (FM_VIEW_OPEN_DIALOG):
+//       * .raw / .vrxp -> Text viewer | Paint | HEX viewer
+//       * .wav         -> Text viewer | Voice recorder | HEX viewer
+//       * Other files  -> Text viewer | HEX viewer
+//   - Screen 3a (FM_VIEW_VIEWER): Plain-text file viewer
+//   - Screen 3b (FM_VIEW_HEX):    HEX + ASCII dump viewer (8 B/row, sliding window)
+//       * Up / Down   : scroll line/row by line/row
+//       * Left / Right: scroll page by page (Shift: fast jump in HEX)
 //       * Del         : return to folder & file list
 //   - Esc from any screen returns directly to Main Menu.
 //   - Supports SPIFFS virtual folders, primary SD FAT via SD.open(), and
@@ -31,11 +36,27 @@
 #define FM_VISIBLE_DRIVE_ROWS  4U
 #define FM_VISIBLE_LIST_ROWS   6U
 #define FM_VIEWER_VIS_LINES    10U
+#define FM_HEX_BYTES_PER_ROW   8U
+#define FM_HEX_VIS_ROWS        10U
 
 enum FileManagerView : uint8_t {
-  FM_VIEW_DRIVES = 0,
-  FM_VIEW_LIST   = 1,
-  FM_VIEW_VIEWER = 2
+  FM_VIEW_DRIVES      = 0,
+  FM_VIEW_LIST        = 1,
+  FM_VIEW_OPEN_DIALOG = 2,
+  FM_VIEW_VIEWER      = 3,
+  FM_VIEW_HEX         = 4
+};
+
+enum FileManagerTargetApp : uint8_t {
+  FM_TARGET_NONE           = 0,
+  FM_TARGET_PAINT          = 1, // .raw / .vrxp -> Paint
+  FM_TARGET_VOICE_RECORDER = 2  // .wav         -> Voice recorder
+};
+
+enum FileManagerOpenOption : uint8_t {
+  FM_OPEN_TEXT   = 0,
+  FM_OPEN_TARGET = 1,
+  FM_OPEN_HEX    = 2
 };
 
 enum FileManagerDriveKind : uint8_t {
@@ -100,7 +121,7 @@ static FmRawFatVolume   fmRawVol;
 static uint32_t         fmRawDirClusterStack[FM_RAW_MAX_DEPTH];
 static uint8_t          fmRawDirDepth      = 0;
 
-// Plain-text viewer state (buffer allocated dynamically to save DRAM when closed)
+// Plain-text & HEX viewer state (buffer allocated dynamically to save DRAM when closed)
 static char*            fmViewerBuf        = NULL;
 static uint32_t         fmViewerBufLen     = 0;
 static uint16_t         fmViewerLineStarts[FM_VIEWER_MAX_LINES];
@@ -108,9 +129,21 @@ static uint8_t          fmViewerLineLens[FM_VIEWER_MAX_LINES];
 static uint16_t         fmViewerLineCount  = 0;
 static uint16_t         fmViewerScroll     = 0;
 static char             fmViewerName[FM_NAME_MAX] = {0};
+static char             fmViewerFullPath[FM_PATH_MAX] = {0};
 static uint32_t         fmViewerFileSize   = 0;
 static bool             fmViewerTruncated  = false;
+static uint32_t         fmHexBaseOffset    = 0;
+static uint32_t         fmHexTotalRows     = 0;
+static uint32_t         fmHexScrollRow     = 0;
+
+// Open-With dialog state
+static FileManagerTargetApp  fmDialogTargetApp   = FM_TARGET_NONE;
+static FileManagerOpenOption fmDialogOptions[3]  = { FM_OPEN_TEXT, FM_OPEN_HEX, FM_OPEN_HEX };
+static uint8_t               fmDialogOptionCount = 2;
+static uint8_t               fmDialogSelectedIdx = 0;
+
 static char             fmStatusMsg[40]    = "Select storage drive";
+static uint32_t         fmErrorBannerUntilMs = 0;
 
 // ----------------------------------------------------------------------------
 // Helpers: Size formatting, path manipulation, sorting
@@ -217,15 +250,40 @@ static bool fmPopParentPath(char* pathBuf, char* poppedName, size_t poppedSz) {
   return true;
 }
 
+static FileManagerTargetApp fmDetectTargetApp(const char* name) {
+  if (name == NULL || name[0] == '\0') return FM_TARGET_NONE;
+  const char* dot = strrchr(name, '.');
+  if (dot == NULL) return FM_TARGET_NONE;
+  if (fmStrCaseCmp(dot, ".raw") == 0 || fmStrCaseCmp(dot, ".vrxp") == 0) {
+    return FM_TARGET_PAINT;
+  }
+  if (fmStrCaseCmp(dot, ".wav") == 0) {
+    return FM_TARGET_VOICE_RECORDER;
+  }
+  return FM_TARGET_NONE;
+}
+
+static void fmSetErrorMsg(const char* msg) {
+  if (msg != NULL) {
+    strncpy(fmStatusMsg, msg, sizeof(fmStatusMsg) - 1);
+    fmStatusMsg[sizeof(fmStatusMsg) - 1] = '\0';
+  }
+  fmErrorBannerUntilMs = millis() + 2600UL;
+}
+
 static void fmFreeViewerBuf() {
   if (fmViewerBuf != NULL) {
     free(fmViewerBuf);
     fmViewerBuf = NULL;
   }
-  fmViewerBufLen    = 0;
-  fmViewerLineCount = 0;
-  fmViewerScroll    = 0;
-  fmViewerTruncated = false;
+  fmViewerBufLen      = 0;
+  fmViewerLineCount   = 0;
+  fmViewerScroll      = 0;
+  fmViewerTruncated   = false;
+  fmHexBaseOffset     = 0;
+  fmHexTotalRows      = 0;
+  fmHexScrollRow      = 0;
+  fmViewerFullPath[0] = '\0';
 }
 
 // ----------------------------------------------------------------------------
@@ -710,23 +768,242 @@ static bool fmOpenFileViewer(const FileManagerEntry& entry) {
 }
 
 // ----------------------------------------------------------------------------
+// Screen 3b: HEX + ASCII file viewer (8 bytes/row, sliding 8 KB window)
+// ----------------------------------------------------------------------------
+
+static void fmHexEnsureWindow(uint32_t byteOffset) {
+  if (fmViewerBuf == NULL || fmActiveDriveIdx >= fmDriveCount) return;
+  const FileManagerDrive& d = fmDrives[fmActiveDriveIdx];
+  if (d.kind == FM_DRIVE_SD_RAW) return; // Initial 8 KB window loaded at offset 0
+
+  uint32_t needEnd = byteOffset + (uint32_t)(FM_HEX_VIS_ROWS * FM_HEX_BYTES_PER_ROW);
+  if (needEnd > fmViewerFileSize) needEnd = fmViewerFileSize;
+
+  if (byteOffset >= fmHexBaseOffset && needEnd <= fmHexBaseOffset + fmViewerBufLen) {
+    return;
+  }
+
+  uint32_t newBase = byteOffset & ~0xFFFUL; // 4 KB aligned sliding window
+  if (newBase > fmViewerFileSize) newBase = 0UL;
+
+  uint32_t bytesRead = 0UL;
+  if (d.kind == FM_DRIVE_SPIFFS) {
+    if (flashFsEnsureMounted()) {
+      File f = flashFs().open(fmViewerFullPath, FILE_READ);
+      if (f) {
+        if (f.seek(newBase)) {
+          uint32_t avail = (fmViewerFileSize > newBase) ? (fmViewerFileSize - newBase) : 0UL;
+          uint32_t toRead = (avail < FM_VIEWER_MAX_BYTES) ? avail : FM_VIEWER_MAX_BYTES;
+          bytesRead = (uint32_t)f.readBytes(fmViewerBuf, toRead);
+        }
+        f.close();
+      }
+    }
+  } else if (d.kind == FM_DRIVE_SD_VFS) {
+    File f = SD.open(fmViewerFullPath, FILE_READ);
+    if (f) {
+      if (f.seek(newBase)) {
+        uint32_t avail = (fmViewerFileSize > newBase) ? (fmViewerFileSize - newBase) : 0UL;
+        uint32_t toRead = (avail < FM_VIEWER_MAX_BYTES) ? avail : FM_VIEWER_MAX_BYTES;
+        bytesRead = (uint32_t)f.readBytes(fmViewerBuf, toRead);
+      }
+      f.close();
+    }
+  }
+
+  fmHexBaseOffset = newBase;
+  fmViewerBufLen  = bytesRead;
+}
+
+static bool fmOpenHexViewer(const FileManagerEntry& entry) {
+  fmFreeViewerBuf();
+  if (fmActiveDriveIdx >= fmDriveCount) return false;
+  const FileManagerDrive& d = fmDrives[fmActiveDriveIdx];
+
+  strncpy(fmViewerName, entry.name, sizeof(fmViewerName) - 1);
+  fmViewerName[sizeof(fmViewerName) - 1] = '\0';
+  fmJoinPath(fmCurrentPath, entry.name, fmViewerFullPath, sizeof(fmViewerFullPath));
+  fmViewerFileSize = entry.sizeBytes;
+
+  uint32_t allocSz = (entry.sizeBytes < FM_VIEWER_MAX_BYTES) ? entry.sizeBytes : FM_VIEWER_MAX_BYTES;
+  if (allocSz < 64UL) allocSz = 64UL;
+  fmViewerBuf = (char*)malloc(allocSz + 1U);
+  if (!fmViewerBuf) {
+    fmSetErrorMsg("Out of RAM for HEX viewer");
+    return false;
+  }
+
+  uint32_t bytesRead = 0UL;
+  if (d.kind == FM_DRIVE_SPIFFS) {
+    if (flashFsEnsureMounted()) {
+      File f = flashFs().open(fmViewerFullPath, FILE_READ);
+      if (f) {
+        fmViewerFileSize = (uint32_t)f.size();
+        uint32_t toRead = (fmViewerFileSize < FM_VIEWER_MAX_BYTES) ? fmViewerFileSize : FM_VIEWER_MAX_BYTES;
+        bytesRead = (uint32_t)f.readBytes(fmViewerBuf, toRead);
+        f.close();
+      }
+    }
+  } else if (d.kind == FM_DRIVE_SD_VFS) {
+    File f = SD.open(fmViewerFullPath, FILE_READ);
+    if (f) {
+      fmViewerFileSize = (uint32_t)f.size();
+      uint32_t toRead = (fmViewerFileSize < FM_VIEWER_MAX_BYTES) ? fmViewerFileSize : FM_VIEWER_MAX_BYTES;
+      bytesRead = (uint32_t)f.readBytes(fmViewerBuf, toRead);
+      f.close();
+    }
+  } else if (d.kind == FM_DRIVE_SD_RAW) {
+    bytesRead = fmRawFatReadFile(entry.startCluster, entry.sizeBytes, fmViewerBuf, FM_VIEWER_MAX_BYTES);
+  }
+
+  fmViewerBufLen  = bytesRead;
+  fmHexBaseOffset = 0UL;
+  fmHexScrollRow  = 0UL;
+
+  if (d.kind == FM_DRIVE_SD_RAW) {
+    fmViewerTruncated = (fmViewerFileSize > FM_VIEWER_MAX_BYTES);
+    fmHexTotalRows    = (fmViewerBufLen > 0UL)
+                          ? ((fmViewerBufLen + FM_HEX_BYTES_PER_ROW - 1UL) / FM_HEX_BYTES_PER_ROW)
+                          : 0UL;
+  } else {
+    fmViewerTruncated = false;
+    fmHexTotalRows    = (fmViewerFileSize > 0UL)
+                          ? ((fmViewerFileSize + FM_HEX_BYTES_PER_ROW - 1UL) / FM_HEX_BYTES_PER_ROW)
+                          : 0UL;
+  }
+
+  fmView = FM_VIEW_HEX;
+  char szStr[12];
+  fmFormatSize(fmViewerFileSize, szStr, sizeof(szStr));
+  snprintf(fmStatusMsg, sizeof(fmStatusMsg), "HEX %s (%s)", fmViewerName, szStr);
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// Open-With Dialog & Target Application Launching (Paint / Voice Recorder)
+// ----------------------------------------------------------------------------
+
+static void fmOpenDialogForSelectedFile() {
+  if (fmEntryCount == 0 || fmSelectedEntryIdx >= fmEntryCount) return;
+  const FileManagerEntry& e = fmEntries[fmSelectedEntryIdx];
+  if (e.isDir) return;
+
+  fmDialogTargetApp = fmDetectTargetApp(e.name);
+  if (fmDialogTargetApp != FM_TARGET_NONE) {
+    fmDialogOptions[0]  = FM_OPEN_TEXT;
+    fmDialogOptions[1]  = FM_OPEN_TARGET;
+    fmDialogOptions[2]  = FM_OPEN_HEX;
+    fmDialogOptionCount = 3;
+  } else {
+    fmDialogOptions[0]  = FM_OPEN_TEXT;
+    fmDialogOptions[1]  = FM_OPEN_HEX;
+    fmDialogOptionCount = 2;
+  }
+  fmDialogSelectedIdx = 0;
+  fmView = FM_VIEW_OPEN_DIALOG;
+}
+
+static bool fmLaunchTargetApp(const FileManagerEntry& entry) {
+  if (fmActiveDriveIdx >= fmDriveCount) return false;
+  const FileManagerDrive& d = fmDrives[fmActiveDriveIdx];
+  char fullPath[FM_PATH_MAX];
+  fmJoinPath(fmCurrentPath, entry.name, fullPath, sizeof(fullPath));
+
+  // Release File Manager viewer memory before allocating target app buffers
+  fmFreeViewerBuf();
+
+  if (fmDialogTargetApp == FM_TARGET_PAINT) {
+    bool ok = false;
+    if (d.kind == FM_DRIVE_SPIFFS) {
+      ok = paintOpenExternalFile(false, fullPath);
+    } else if (d.kind == FM_DRIVE_SD_VFS) {
+      ok = paintOpenExternalFile(true, fullPath);
+    } else if (d.kind == FM_DRIVE_SD_RAW) {
+      if (entry.sizeBytes > 0UL && entry.sizeBytes <= PAINT_CODEC_BUF_BYTES) {
+        uint8_t* tmp = (uint8_t*)malloc(entry.sizeBytes);
+        if (tmp != NULL) {
+          uint32_t rd = fmRawFatReadFile(entry.startCluster, entry.sizeBytes, (char*)tmp, entry.sizeBytes);
+          if (rd == entry.sizeBytes) {
+            ok = paintOpenExternalFile(true, fullPath, tmp, rd);
+          }
+          free(tmp);
+        }
+      }
+    }
+    if (!ok) {
+      fmView = FM_VIEW_LIST;
+      fmSetErrorMsg("Invalid Paint .raw/.vrxp file");
+      return false;
+    }
+    fmView = FM_VIEW_LIST;
+    return true;
+  }
+
+  if (fmDialogTargetApp == FM_TARGET_VOICE_RECORDER) {
+    if (d.kind == FM_DRIVE_SD_RAW) {
+      fmView = FM_VIEW_LIST;
+      fmSetErrorMsg("WAV play: SPIFFS or SD Part 1");
+      return false;
+    }
+    bool ok = voiceRecorderOpenExternalFile(d.kind == FM_DRIVE_SD_VFS, fullPath);
+    if (!ok) {
+      fmView = FM_VIEW_LIST;
+      fmSetErrorMsg("Not 16kHz IMA ADPCM WAV");
+      return false;
+    }
+    fmView = FM_VIEW_LIST;
+    return true;
+  }
+
+  fmView = FM_VIEW_LIST;
+  return false;
+}
+
+static void fmExecuteDialogSelection() {
+  if (fmView != FM_VIEW_OPEN_DIALOG) return;
+  if (fmEntryCount == 0 || fmSelectedEntryIdx >= fmEntryCount) {
+    fmView = FM_VIEW_LIST;
+    return;
+  }
+  if (fmDialogSelectedIdx >= fmDialogOptionCount) {
+    fmDialogSelectedIdx = 0;
+  }
+  const FileManagerEntry& e = fmEntries[fmSelectedEntryIdx];
+  FileManagerOpenOption opt = fmDialogOptions[fmDialogSelectedIdx];
+
+  if (opt == FM_OPEN_TEXT) {
+    if (!fmOpenFileViewer(e)) {
+      fmView = FM_VIEW_LIST;
+    }
+  } else if (opt == FM_OPEN_HEX) {
+    if (!fmOpenHexViewer(e)) {
+      fmView = FM_VIEW_LIST;
+    }
+  } else if (opt == FM_OPEN_TARGET) {
+    fmLaunchTargetApp(e);
+  }
+}
+
+// ----------------------------------------------------------------------------
 // Lifecycle: Enter & Exit
 // ----------------------------------------------------------------------------
 
 void enterFileManagerScreen() {
   fmFreeViewerBuf();
-  fmView = FM_VIEW_DRIVES;
+  fmView               = FM_VIEW_DRIVES;
   strcpy(fmCurrentPath, "/");
-  fmEntryCount       = 0;
-  fmSelectedEntryIdx = 0;
-  fmListScroll       = 0;
-  fmRawDirDepth      = 0;
+  fmEntryCount         = 0;
+  fmSelectedEntryIdx   = 0;
+  fmListScroll         = 0;
+  fmRawDirDepth        = 0;
+  fmErrorBannerUntilMs = 0;
   fmScanDrives();
   currentScreen = SCREEN_FILE_MANAGER;
 }
 
 void exitFileManagerScreen() {
   fmFreeViewerBuf();
+  fmErrorBannerUntilMs = 0;
 }
 
 // ----------------------------------------------------------------------------
@@ -774,13 +1051,23 @@ static void fmActionOpenSelected() {
       fmCurrentPath[sizeof(fmCurrentPath) - 1] = '\0';
       fmLoadCurrentDirectory();
     } else {
-      fmOpenFileViewer(e);
+      fmOpenDialogForSelectedFile();
     }
+    return;
+  }
+
+  if (fmView == FM_VIEW_OPEN_DIALOG) {
+    fmExecuteDialogSelection();
   }
 }
 
 static void fmActionGoBack() {
-  if (fmView == FM_VIEW_VIEWER) {
+  if (fmView == FM_VIEW_OPEN_DIALOG) {
+    fmView = FM_VIEW_LIST;
+    return;
+  }
+
+  if (fmView == FM_VIEW_VIEWER || fmView == FM_VIEW_HEX) {
     fmFreeViewerBuf();
     fmView = FM_VIEW_LIST;
     snprintf(fmStatusMsg, sizeof(fmStatusMsg), "%s | %u items", fmCurrentPath, (unsigned)fmEntryCount);
@@ -838,6 +1125,26 @@ static void fmActionMove(int16_t delta) {
     return;
   }
 
+  if (fmView == FM_VIEW_OPEN_DIALOG) {
+    if (fmDialogOptionCount == 0) return;
+    int16_t next = (int16_t)fmDialogSelectedIdx + delta;
+    if (next < 0) next = (int16_t)(fmDialogOptionCount - 1U);
+    if (next >= (int16_t)fmDialogOptionCount) next = 0;
+    fmDialogSelectedIdx = (uint8_t)next;
+    return;
+  }
+
+  if (fmView == FM_VIEW_HEX) {
+    uint32_t maxSc = (fmHexTotalRows > FM_HEX_VIS_ROWS)
+                       ? (fmHexTotalRows - FM_HEX_VIS_ROWS)
+                       : 0UL;
+    int32_t nextSc = (int32_t)fmHexScrollRow + (int32_t)delta;
+    if (nextSc < 0) nextSc = 0;
+    if (nextSc > (int32_t)maxSc) nextSc = (int32_t)maxSc;
+    fmHexScrollRow = (uint32_t)nextSc;
+    return;
+  }
+
   // Plain-text viewer scroll
   uint16_t maxSc = (fmViewerLineCount > FM_VIEWER_VIS_LINES)
                      ? (uint16_t)(fmViewerLineCount - FM_VIEWER_VIS_LINES)
@@ -854,7 +1161,8 @@ static void fmActionMove(int16_t delta) {
 
 static void drawTopRightFmActionIcon() {
   uint16_t col = (fmView == FM_VIEW_DRIVES) ? COLOR_ACCENT : COLOR_WARN;
-  const char* lbl = (fmView == FM_VIEW_DRIVES) ? "REF" : "UP";
+  const char* lbl = (fmView == FM_VIEW_DRIVES) ? "REF"
+                  : ((fmView == FM_VIEW_OPEN_DIALOG || fmView == FM_VIEW_VIEWER || fmView == FM_VIEW_HEX) ? "BCK" : "UP");
   canvas.fillRoundRect(204, 2, 32, 24, 6, COLOR_HEX_FILL);
   canvas.drawRoundRect(204, 2, 32, 24, 6, col);
   canvas.setFont(&fonts::Font0);
@@ -945,7 +1253,7 @@ void drawFileManagerScreen() {
     return;
   }
 
-  if (fmView == FM_VIEW_LIST) {
+  if (fmView == FM_VIEW_LIST || fmView == FM_VIEW_OPEN_DIALOG) {
     const FileManagerDrive& d = fmDrives[fmActiveDriveIdx];
     const char* drvPrefix = (d.kind == FM_DRIVE_SPIFFS) ? "SPIFFS" : ((d.partIndex == 0) ? "SD1" : "SD2");
 
@@ -991,9 +1299,12 @@ void drawFileManagerScreen() {
           canvas.fillRect(12, ry + 6, 6, 3, COLOR_WARN);
           canvas.fillRoundRect(12, ry + 8, 12, 9, 2, COLOR_WARN);
         } else {
-          canvas.drawRect(13, ry + 6, 10, 12, COLOR_ACCENT);
-          canvas.drawFastHLine(15, ry + 10, 6, COLOR_ACCENT);
-          canvas.drawFastHLine(15, ry + 13, 5, COLOR_ACCENT);
+          FileManagerTargetApp tgt = fmDetectTargetApp(e.name);
+          uint16_t icoCol = (tgt == FM_TARGET_PAINT) ? COLOR_GREEN
+                          : ((tgt == FM_TARGET_VOICE_RECORDER) ? COLOR_WARN : COLOR_ACCENT);
+          canvas.drawRect(13, ry + 6, 10, 12, icoCol);
+          canvas.drawFastHLine(15, ry + 10, 6, icoCol);
+          canvas.drawFastHLine(15, ry + 13, 5, icoCol);
         }
 
         // Truncated name
@@ -1023,17 +1334,182 @@ void drawFileManagerScreen() {
       }
     }
 
-    // Bottom hint bar
-    canvas.fillRoundRect(6, 210, 228, 24, 5, COLOR_TOPBAR);
-    canvas.drawRoundRect(6, 210, 228, 24, 5, COLOR_HEX_BORDER);
+    // Bottom hint / error status bar
+    bool showErr = (fmErrorBannerUntilMs != 0UL && (int32_t)(fmErrorBannerUntilMs - millis()) > 0);
+    canvas.fillRoundRect(6, 210, 228, 24, 5, showErr ? 0x3800 : COLOR_TOPBAR);
+    canvas.drawRoundRect(6, 210, 228, 24, 5, showErr ? COLOR_RED : COLOR_HEX_BORDER);
     canvas.setFont(&fonts::Font0);
     canvas.setTextDatum(middle_center);
-    canvas.setTextColor(COLOR_ACCENT, COLOR_TOPBAR);
-    canvas.drawString("OK:Open  Del:Up  Up/Dn:Move  Esc:Exit", 120, 222);
+    canvas.setTextColor(showErr ? COLOR_RED : COLOR_ACCENT, showErr ? 0x3800 : COLOR_TOPBAR);
+    canvas.drawString(showErr ? fmStatusMsg : "OK:Open  Del:Up  Up/Dn:Move  Esc:Exit", 120, 222);
+
+    if (fmView == FM_VIEW_OPEN_DIALOG) {
+      // Centered Open-With modal dialog (x=16..224, y=44..198)
+      canvas.fillRoundRect(16, 44, 208, 154, 8, 0x0841);
+      canvas.drawRoundRect(16, 44, 208, 154, 8, COLOR_ACCENT);
+      canvas.drawRoundRect(17, 45, 206, 152, 7, COLOR_ACCENT);
+
+      canvas.setFont(&fonts::Font2);
+      canvas.setTextDatum(middle_center);
+      canvas.setTextColor(COLOR_ACCENT, 0x0841);
+      canvas.drawString("Open file with:", 120, 58);
+
+      if (fmSelectedEntryIdx < fmEntryCount) {
+        const FileManagerEntry& selFile = fmEntries[fmSelectedEntryIdx];
+        char szStr[12];
+        fmFormatSize(selFile.sizeBytes, szStr, sizeof(szStr));
+        char subDisp[34];
+        snprintf(subDisp, sizeof(subDisp), "%s (%s)", selFile.name, szStr);
+        if (strlen(subDisp) > 30) {
+          subDisp[28] = '.';
+          subDisp[29] = '.';
+          subDisp[30] = '\0';
+        }
+        canvas.setFont(&fonts::Font0);
+        canvas.setTextColor(COLOR_SUBTEXT, 0x0841);
+        canvas.drawString(subDisp, 120, 75);
+      }
+
+      canvas.drawFastHLine(24, 85, 192, COLOR_HEX_BORDER);
+
+      for (uint8_t i = 0; i < fmDialogOptionCount; i++) {
+        int16_t oy = (int16_t)(91 + i * 30);
+        bool sel = (i == fmDialogSelectedIdx);
+        FileManagerOpenOption opt = fmDialogOptions[i];
+
+        uint16_t bg  = sel ? COLOR_HEX_ACTIVE : COLOR_HEX_FILL;
+        uint16_t brd = sel ? COLOR_GREEN : COLOR_HEX_BORDER;
+        canvas.fillRoundRect(24, oy, 192, 26, 5, bg);
+        canvas.drawRoundRect(24, oy, 192, 26, 5, brd);
+
+        const char* optName  = "Text viewer";
+        const char* optBadge = "TXT";
+        uint16_t badgeCol    = COLOR_ACCENT;
+        if (opt == FM_OPEN_TARGET) {
+          if (fmDialogTargetApp == FM_TARGET_PAINT) {
+            optName = "Paint";
+          } else {
+            optName = "Voice recorder";
+          }
+          optBadge = "APP";
+          badgeCol = COLOR_GREEN;
+        } else if (opt == FM_OPEN_HEX) {
+          optName  = "HEX viewer";
+          optBadge = "HEX";
+          badgeCol = COLOR_WARN;
+        }
+
+        // Badge pill on right side of option row
+        canvas.fillRoundRect(182, oy + 5, 28, 16, 3, COLOR_BG);
+        canvas.drawRoundRect(182, oy + 5, 28, 16, 3, badgeCol);
+        canvas.setFont(&fonts::Font0);
+        canvas.setTextDatum(middle_center);
+        canvas.setTextColor(badgeCol, COLOR_BG);
+        canvas.drawString(optBadge, 196, oy + 13);
+
+        // Numbered option label on left
+        char optBuf[28];
+        snprintf(optBuf, sizeof(optBuf), "%s%u. %s", sel ? "> " : "  ", (unsigned)(i + 1U), optName);
+        canvas.setTextDatum(middle_left);
+        canvas.setTextColor(sel ? COLOR_GREEN : COLOR_TEXT, bg);
+        canvas.drawString(optBuf, 30, oy + 13);
+      }
+
+      canvas.setFont(&fonts::Font0);
+      canvas.setTextDatum(middle_center);
+      canvas.setTextColor(COLOR_SUBTEXT, 0x0841);
+      canvas.drawString("Up/Dn:Pick  OK:Open  Del:Back", 120, 189);
+    }
     return;
   }
 
-  // Screen 3: Plain-text file viewer
+  if (fmView == FM_VIEW_HEX) {
+    // Screen 3b: HEX + ASCII viewer
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextDatum(middle_left);
+    canvas.setTextColor(COLOR_WARN, COLOR_BG);
+    char titleDisp[20];
+    strncpy(titleDisp, fmViewerName, 18);
+    titleDisp[18] = '\0';
+    canvas.drawString(titleDisp, 8, 37);
+
+    canvas.setTextDatum(middle_right);
+    canvas.setTextColor(COLOR_SUBTEXT, COLOR_BG);
+    char szStr[12];
+    fmFormatSize(fmViewerFileSize, szStr, sizeof(szStr));
+    uint32_t topOff = fmHexScrollRow * FM_HEX_BYTES_PER_ROW;
+    snprintf(buf, sizeof(buf), "HEX %05lX/%s%s", (unsigned long)(topOff & 0xFFFFFUL), szStr, fmViewerTruncated ? "+" : "");
+    canvas.drawString(buf, 232, 37);
+
+    // Hex canvas panel
+    canvas.fillRoundRect(4, 46, 232, 162, 5, 0x0841);
+    canvas.drawRoundRect(4, 46, 232, 162, 5, COLOR_HEX_BORDER);
+
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextDatum(top_left);
+    if (fmHexTotalRows == 0UL || fmViewerBuf == NULL) {
+      canvas.setTextColor(COLOR_SUBTEXT, 0x0841);
+      canvas.drawString("(Empty or unreadable file)", 12, 60);
+    } else {
+      fmHexEnsureWindow(fmHexScrollRow * FM_HEX_BYTES_PER_ROW);
+      canvas.drawFastVLine(166, 49, 156, COLOR_HEX_BORDER);
+
+      static const int16_t HEX_COL_X[FM_HEX_BYTES_PER_ROW] = { 42, 57, 72, 87, 105, 120, 135, 150 };
+      char offStr[8];
+      char hexStr[4];
+      char ascChar[2] = { ' ', '\0' };
+
+      for (uint8_t row = 0; row < FM_HEX_VIS_ROWS; row++) {
+        uint32_t rowIdx = fmHexScrollRow + (uint32_t)row;
+        if (rowIdx >= fmHexTotalRows) break;
+        uint32_t rowOff = rowIdx * FM_HEX_BYTES_PER_ROW;
+        int16_t ry = (int16_t)(52 + row * 15);
+
+        snprintf(offStr, sizeof(offStr), "%05lX", (unsigned long)(rowOff & 0xFFFFFUL));
+        canvas.setTextColor(COLOR_WARN, 0x0841);
+        canvas.drawString(offStr, 8, ry);
+
+        for (uint8_t b = 0; b < FM_HEX_BYTES_PER_ROW; b++) {
+          uint32_t bytePos = rowOff + (uint32_t)b;
+          if (bytePos >= fmViewerFileSize) break;
+          if (bytePos < fmHexBaseOffset || (bytePos - fmHexBaseOffset) >= fmViewerBufLen) break;
+
+          uint8_t val = (uint8_t)fmViewerBuf[bytePos - fmHexBaseOffset];
+          snprintf(hexStr, sizeof(hexStr), "%02X", (unsigned)val);
+          canvas.setTextColor((val == 0x00U) ? COLOR_SUBTEXT : COLOR_TEXT, 0x0841);
+          canvas.drawString(hexStr, HEX_COL_X[b], ry);
+
+          bool printable = (val >= 0x20U && val <= 0x7EU);
+          ascChar[0] = printable ? (char)val : '.';
+          canvas.setTextColor(printable ? COLOR_GREEN : COLOR_SUBTEXT, 0x0841);
+          canvas.drawString(ascChar, (int16_t)(170 + b * 6), ry);
+        }
+      }
+
+      // Vertical scrollbar track when file exceeds one page
+      if (fmHexTotalRows > FM_HEX_VIS_ROWS) {
+        int16_t trackY = 50;
+        int16_t trackH = 152;
+        canvas.fillRect(231, trackY, 3, trackH, COLOR_HEX_FILL);
+        int16_t thumbH = (int16_t)(((uint32_t)trackH * FM_HEX_VIS_ROWS) / fmHexTotalRows);
+        if (thumbH < 14) thumbH = 14;
+        uint32_t maxSc = fmHexTotalRows - FM_HEX_VIS_ROWS;
+        int16_t thumbY = trackY + (int16_t)(((uint64_t)(trackH - thumbH) * fmHexScrollRow) / maxSc);
+        canvas.fillRect(231, thumbY, 3, thumbH, COLOR_WARN);
+      }
+    }
+
+    // Bottom hint bar
+    canvas.fillRoundRect(6, 212, 228, 22, 5, COLOR_TOPBAR);
+    canvas.drawRoundRect(6, 212, 228, 22, 5, COLOR_HEX_BORDER);
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextDatum(middle_center);
+    canvas.setTextColor(COLOR_ACCENT, COLOR_TOPBAR);
+    canvas.drawString("Up/Dn:Row  Lt/Rt:Pg  Del:Back", 120, 223);
+    return;
+  }
+
+  // Screen 3a: Plain-text file viewer
   canvas.setFont(&fonts::Font0);
   canvas.setTextDatum(middle_left);
   canvas.setTextColor(COLOR_GREEN, COLOR_BG);
@@ -1132,6 +1608,24 @@ void handleFileManagerScreenTap(int16_t x, int16_t y) {
     return;
   }
 
+  if (fmView == FM_VIEW_OPEN_DIALOG) {
+    for (uint8_t i = 0; i < fmDialogOptionCount; i++) {
+      int16_t oy = (int16_t)(91 + i * 30);
+      if (y >= oy && y < oy + 26 && x >= 24 && x <= 216) {
+        fmDialogSelectedIdx = i;
+        fmExecuteDialogSelection();
+        renderCurrentScreen();
+        return;
+      }
+    }
+    // Tap outside modal dismisses dialog back to file list
+    if (x < 16 || x > 224 || y < 44 || y > 198) {
+      fmView = FM_VIEW_LIST;
+      renderCurrentScreen();
+    }
+    return;
+  }
+
   if (fmView == FM_VIEW_LIST) {
     for (uint8_t row = 0; row < FM_VISIBLE_LIST_ROWS; row++) {
       uint8_t idx = (uint8_t)(fmListScroll + row);
@@ -1147,7 +1641,7 @@ void handleFileManagerScreenTap(int16_t x, int16_t y) {
     return;
   }
 
-  if (fmView == FM_VIEW_VIEWER) {
+  if (fmView == FM_VIEW_VIEWER || fmView == FM_VIEW_HEX) {
     if (y >= 46 && y < 130) {
       fmActionMove(-5);
       renderCurrentScreen();
@@ -1174,12 +1668,27 @@ void handleFileManagerKey(const CardputerKeyEvent& ev) {
     if (fmView == FM_VIEW_VIEWER) {
       fmActionMove(-(int16_t)FM_VIEWER_VIS_LINES);
       renderCurrentScreen();
+    } else if (fmView == FM_VIEW_HEX) {
+      fmActionMove(ev.shift ? -64 : -(int16_t)FM_HEX_VIS_ROWS);
+      renderCurrentScreen();
     }
     return;
   }
   if (ev.code == CP_KEY_RIGHT) {
     if (fmView == FM_VIEW_VIEWER) {
       fmActionMove((int16_t)FM_VIEWER_VIS_LINES);
+      renderCurrentScreen();
+    } else if (fmView == FM_VIEW_HEX) {
+      fmActionMove(ev.shift ? 64 : (int16_t)FM_HEX_VIS_ROWS);
+      renderCurrentScreen();
+    }
+    return;
+  }
+  if (fmView == FM_VIEW_OPEN_DIALOG && ch >= '1' && ch <= '3') {
+    uint8_t idx = (uint8_t)(ch - '1');
+    if (idx < fmDialogOptionCount) {
+      fmDialogSelectedIdx = idx;
+      fmExecuteDialogSelection();
       renderCurrentScreen();
     }
     return;
